@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::{parse_settings, read_optional};
@@ -33,15 +33,35 @@ pub(crate) struct Homes {
     pub(crate) codex_shadows: Vec<PathBuf>,
     /// Each stands in for `~/.claude`.
     pub(crate) claude: Vec<PathBuf>,
-    /// What's there but couldn't be read, and why, so folders may be missing above.
-    pub(crate) unreadable: Vec<String>,
+    /// The tool (as `connect` names it) and why, for a list of its folders that's there but
+    /// couldn't be read, so some may be missing above.
+    pub(crate) unreadable: Vec<(&'static str, String)>,
+    /// The same for a `settings.json`, which can name folders of [`IN_SETTINGS`].
+    pub(crate) unreadable_settings: Vec<String>,
 }
+
+/// The tools whose folders T3 Code's settings can name.
+const IN_SETTINGS: [&str; 2] = ["Claude Code", "Codex"];
 
 impl Homes {
     /// Every folder that needs Codex's hooks on this system.
     pub(crate) fn codex_dirs(&self) -> impl Iterator<Item = &PathBuf> {
         let shadows = self.codex_shadows.iter().filter(|_| cfg!(windows));
         self.codex.iter().chain(shadows)
+    }
+
+    /// Why some of `tool`'s folders may have been missed, if they may. Unreadable settings
+    /// don't matter for a tool that isn't `installed`.
+    pub(crate) fn trouble(&self, tool: &str, installed: bool) -> Option<String> {
+        let settings = self.unreadable_settings.iter();
+        let settings = settings.filter(|_| installed && IN_SETTINGS.contains(&tool));
+        let lists = self.unreadable.iter().filter(|(name, _)| *name == tool);
+        let why: Vec<&str> = lists
+            .map(|(_, why)| why)
+            .chain(settings)
+            .map(String::as_str)
+            .collect();
+        (!why.is_empty()).then(|| format!("T3 Code's folders: {}", why.join("; ")))
     }
 }
 
@@ -56,14 +76,22 @@ fn homes_in(base: &Path, home: &Path) -> Homes {
     let mut found = Homes::default();
     for state in ["userdata", "dev"].map(|name| base.join(name)) {
         let providers = state.join("providers");
-        for profile in folders(&providers.join("antigravity"), &mut found.unreadable) {
-            add(&mut found.antigravity, profile);
+        match folders(&providers.join("antigravity")) {
+            Ok(dirs) => dirs
+                .into_iter()
+                .for_each(|dir| add(&mut found.antigravity, dir)),
+            Err(e) => found
+                .unreadable
+                .push(("Antigravity agent", format!("{e:#}"))),
         }
-        for account in folders(&providers.join("codex"), &mut found.unreadable) {
-            add(&mut found.codex_shadows, account.join("shadow"));
+        match folders(&providers.join("codex")) {
+            Ok(dirs) => dirs
+                .into_iter()
+                .for_each(|dir| add(&mut found.codex_shadows, dir.join("shadow"))),
+            Err(e) => found.unreadable.push(("Codex", format!("{e:#}"))),
         }
         let settings = read_settings(&state.join("settings.json")).unwrap_or_else(|e| {
-            found.unreadable.push(format!("{e:#}"));
+            found.unreadable_settings.push(format!("{e:#}"));
             Value::Null
         });
         let accounts = settings["providerInstances"].as_object();
@@ -119,20 +147,18 @@ fn read_settings(path: &Path) -> Result<Value> {
 }
 
 /// The folders in `dir`, none if it isn't there.
-fn folders(dir: &Path, unreadable: &mut Vec<String>) -> Vec<PathBuf> {
+fn folders(dir: &Path) -> Result<Vec<PathBuf>> {
     let listed = std::fs::read_dir(dir).and_then(|all| {
         all.map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<Vec<_>>>()
     });
-    let mut dirs = listed.unwrap_or_else(|e| {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            unreadable.push(format!("reading {}: {e}", dir.display()));
-        }
-        Vec::new()
-    });
+    let mut dirs = match listed {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        listed => listed.with_context(|| format!("reading {}", dir.display()))?,
+    };
     dirs.retain(|path| path.is_dir());
     dirs.sort();
-    dirs
+    Ok(dirs)
 }
 
 fn add(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
@@ -194,7 +220,7 @@ mod tests {
         assert_eq!(found.codex, [by_env, work]);
         assert_eq!(found.codex_shadows, [shadow.clone(), own_shadow]);
         assert_eq!(found.claude, [claude]);
-        assert!(found.unreadable.is_empty(), "{:?}", found.unreadable);
+        assert_eq!(found.trouble("Codex", true), None);
 
         // Settings that can't be read leave the folders T3 Code makes itself, and are told.
         std::fs::write(state.join("settings.json"), "{ nope").unwrap();
@@ -202,12 +228,18 @@ mod tests {
         assert_eq!(found.antigravity, [agy, dev_agy]);
         assert_eq!(found.codex_shadows, [shadow]);
         assert!(found.codex.is_empty() && found.claude.is_empty());
-        assert_eq!(found.unreadable.len(), 1, "{:?}", found.unreadable);
+        for tool in IN_SETTINGS {
+            assert!(found.trouble(tool, true).unwrap().contains("settings.json"));
+            assert_eq!(found.trouble(tool, false), None);
+        }
+        assert_eq!(found.trouble("Antigravity agent", true), None);
 
         // So is a folder that can't be listed (here because it's a file).
         std::fs::remove_dir_all(state.join("providers/antigravity")).unwrap();
         std::fs::write(state.join("providers/antigravity"), "").unwrap();
-        assert_eq!(homes_in(&base, &home).unreadable.len(), 2);
+        let found = homes_in(&base, &home);
+        assert!(found.trouble("Antigravity agent", false).is_some());
+        assert_eq!(found.trouble("Codex", false), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -111,10 +111,16 @@ impl Places {
         with_t3(&self.codex, self.t3.codex_dirs())
     }
 
-    /// A line for T3 Code when some of its folders may have been missed. It has none otherwise.
-    fn t3_trouble(&self) -> Option<(&'static str, Result<Outcome>)> {
-        let why = &self.t3.unreadable;
-        (!why.is_empty()).then(|| ("T3 Code", Err(anyhow::anyhow!("{}", why.join("; ")))))
+    /// Fail the tools that T3 Code may run from a folder that couldn't be found, rather than
+    /// call them done. One that failed already keeps its own reason.
+    fn tell_t3_trouble(&self, steps: &mut [(&'static str, Result<Outcome>)]) {
+        for (tool, result) in steps {
+            let Ok(outcome) = &*result else { continue };
+            let installed = *outcome != Outcome::NotInstalled;
+            if let Some(why) = self.t3.trouble(tool, installed) {
+                *result = Err(anyhow::Error::msg(why));
+            }
+        }
     }
 }
 
@@ -218,7 +224,7 @@ pub fn connect(exe: &Path, vsix: Option<&Path>, jetbrains: Option<&Path>) -> Res
             connect_antigravity_hooks(dir, antigravity_installed || dir != gemini, exe)
         }),
     ));
-    steps.extend(places.t3_trouble());
+    places.tell_t3_trouble(&mut steps);
     steps.push(("Zed", connect_zed(&zed_data_dirs(&places.home), exe)));
     let files = plugins::file_plugins(&places.home);
     for plugin in &files {
@@ -302,7 +308,7 @@ pub fn disconnect(data_dir: &Path) -> Result<bool> {
             disconnect_antigravity_hooks(dir, antigravity_installed || dir != gemini)
         }),
     ));
-    steps.extend(places.t3_trouble());
+    places.tell_t3_trouble(&mut steps);
     steps.push(("Zed", disconnect_zed(&zed_data_dirs(&places.home))));
     let files = plugins::file_plugins(&places.home);
     for plugin in &files {
