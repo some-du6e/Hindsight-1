@@ -13,8 +13,10 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
 use serde_json::Value;
 
+use super::{parse_settings, read_optional};
 use crate::config;
 
 /// Folders that are there, without duplicates.
@@ -31,6 +33,16 @@ pub(crate) struct Homes {
     pub(crate) codex_shadows: Vec<PathBuf>,
     /// Each stands in for `~/.claude`.
     pub(crate) claude: Vec<PathBuf>,
+    /// What's there but couldn't be read, and why, so folders may be missing above.
+    pub(crate) unreadable: Vec<String>,
+}
+
+impl Homes {
+    /// Every folder that needs Codex's hooks on this system.
+    pub(crate) fn codex_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        let shadows = self.codex_shadows.iter().filter(|_| cfg!(windows));
+        self.codex.iter().chain(shadows)
+    }
 }
 
 pub(crate) fn homes(home: &Path) -> Homes {
@@ -44,15 +56,16 @@ fn homes_in(base: &Path, home: &Path) -> Homes {
     let mut found = Homes::default();
     for state in ["userdata", "dev"].map(|name| base.join(name)) {
         let providers = state.join("providers");
-        for profile in folders(&providers.join("antigravity")) {
+        for profile in folders(&providers.join("antigravity"), &mut found.unreadable) {
             add(&mut found.antigravity, profile);
         }
-        for account in folders(&providers.join("codex")) {
+        for account in folders(&providers.join("codex"), &mut found.unreadable) {
             add(&mut found.codex_shadows, account.join("shadow"));
         }
-        let settings = std::fs::read_to_string(state.join("settings.json")).unwrap_or_default();
-        let settings: Value =
-            serde_json::from_str(settings.trim_start_matches('\u{feff}')).unwrap_or_default();
+        let settings = read_settings(&state.join("settings.json")).unwrap_or_else(|e| {
+            found.unreadable.push(format!("{e:#}"));
+            Value::Null
+        });
         let accounts = settings["providerInstances"].as_object();
         for account in accounts.into_iter().flat_map(|all| all.values()) {
             let named = |key: &str| absolute(account["config"][key].as_str()?, home);
@@ -97,9 +110,27 @@ fn absolute(path: &str, home: &Path) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn folders(dir: &Path) -> Vec<PathBuf> {
-    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    let mut dirs: Vec<PathBuf> = entries.map(|e| e.path()).filter(|p| p.is_dir()).collect();
+/// T3 Code's settings; null if it has none yet.
+fn read_settings(path: &Path) -> Result<Value> {
+    Ok(match read_optional(path)? {
+        Some(raw) => Value::Object(parse_settings(&raw, path)?),
+        None => Value::Null,
+    })
+}
+
+/// The folders in `dir`, none if it isn't there.
+fn folders(dir: &Path, unreadable: &mut Vec<String>) -> Vec<PathBuf> {
+    let listed = std::fs::read_dir(dir).and_then(|all| {
+        all.map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    let mut dirs = listed.unwrap_or_else(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            unreadable.push(format!("reading {}: {e}", dir.display()));
+        }
+        Vec::new()
+    });
+    dirs.retain(|path| path.is_dir());
     dirs.sort();
     dirs
 }
@@ -163,13 +194,20 @@ mod tests {
         assert_eq!(found.codex, [by_env, work]);
         assert_eq!(found.codex_shadows, [shadow.clone(), own_shadow]);
         assert_eq!(found.claude, [claude]);
+        assert!(found.unreadable.is_empty(), "{:?}", found.unreadable);
 
-        // Settings that can't be read leave the folders T3 Code makes itself.
+        // Settings that can't be read leave the folders T3 Code makes itself, and are told.
         std::fs::write(state.join("settings.json"), "{ nope").unwrap();
         let found = homes_in(&base, &home);
         assert_eq!(found.antigravity, [agy, dev_agy]);
         assert_eq!(found.codex_shadows, [shadow]);
         assert!(found.codex.is_empty() && found.claude.is_empty());
+        assert_eq!(found.unreadable.len(), 1, "{:?}", found.unreadable);
+
+        // So is a folder that can't be listed (here because it's a file).
+        std::fs::remove_dir_all(state.join("providers/antigravity")).unwrap();
+        std::fs::write(state.join("providers/antigravity"), "").unwrap();
+        assert_eq!(homes_in(&base, &home).unreadable.len(), 2);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -34,6 +34,9 @@ hooks to the folders T3 Code uses instead:
 If you set `T3CODE_HOME`, Hindsight has to see it too. A folder T3 Code makes later is picked up the next time Hindsight
 starts, and chats that are already open may need a restart.
 
+Disconnecting looks in the folders T3 Code uses at that moment. If you removed an account from T3 Code before that but
+kept its folder, take the entries that run `hindsight-daemon emit` out of that folder yourself.
+
 ## Prompts T3 Code sends for you
 
 Some prompts aren't yours: a task one agent hands to another (`delegate_task`), the message that wakes it when that task

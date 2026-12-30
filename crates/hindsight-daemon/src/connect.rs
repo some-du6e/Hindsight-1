@@ -108,8 +108,13 @@ impl Places {
 impl Places {
     /// Codex's folder and the others T3 Code runs it from.
     fn codex_dirs(&self) -> Vec<&Path> {
-        let shadows = self.t3.codex_shadows.iter().filter(|_| cfg!(windows));
-        with_t3(&self.codex, self.t3.codex.iter().chain(shadows))
+        with_t3(&self.codex, self.t3.codex_dirs())
+    }
+
+    /// A line for T3 Code when some of its folders may have been missed. It has none otherwise.
+    fn t3_trouble(&self) -> Option<(&'static str, Result<Outcome>)> {
+        let why = &self.t3.unreadable;
+        (!why.is_empty()).then(|| ("T3 Code", Err(anyhow::anyhow!("{}", why.join("; ")))))
     }
 }
 
@@ -213,6 +218,7 @@ pub fn connect(exe: &Path, vsix: Option<&Path>, jetbrains: Option<&Path>) -> Res
             connect_antigravity_hooks(dir, antigravity_installed || dir != gemini, exe)
         }),
     ));
+    steps.extend(places.t3_trouble());
     steps.push(("Zed", connect_zed(&zed_data_dirs(&places.home), exe)));
     let files = plugins::file_plugins(&places.home);
     for plugin in &files {
@@ -296,6 +302,7 @@ pub fn disconnect(data_dir: &Path) -> Result<bool> {
             disconnect_antigravity_hooks(dir, antigravity_installed || dir != gemini)
         }),
     ));
+    steps.extend(places.t3_trouble());
     steps.push(("Zed", disconnect_zed(&zed_data_dirs(&places.home))));
     let files = plugins::file_plugins(&places.home);
     for plugin in &files {
