@@ -568,9 +568,9 @@ fn codex_hooks_installed() -> bool {
         return false;
     };
     let own = crate::config::env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
-    let t3 = crate::connect::t3code::homes(&home);
-    std::iter::once(&own)
-        .chain(t3.codex_dirs())
+    let mut dirs = vec![own];
+    dirs.extend(crate::connect::t3code::homes(&home).codex_dirs().cloned());
+    dirs.into_iter()
         .filter_map(|dir| std::fs::read_to_string(dir.join("hooks.json")).ok())
         .any(|s| s.contains("hindsight-daemon") && s.contains("emit --source codex"))
 }
